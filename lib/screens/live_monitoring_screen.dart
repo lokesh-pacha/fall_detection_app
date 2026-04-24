@@ -1,47 +1,36 @@
 import 'dart:async';
-import 'package:fall_detection_app/screens/live_data.dart';
 import 'package:flutter/material.dart';
+import 'package:fall_detection_app/screens/live_data.dart'; // Ensure this path is correct
 import '../widgets/ecg_graph.dart';
 
 class LiveMonitoringScreen extends StatefulWidget {
-  final List<double> eegData;
-  final List<double> emgData;
-  final List<double> accData;
-
-  const LiveMonitoringScreen({
-    super.key,
-    required this.eegData,
-    required this.emgData,
-    required this.accData,
-  });
+  const LiveMonitoringScreen({super.key});
 
   @override
   State<LiveMonitoringScreen> createState() => _LiveMonitoringScreenState();
 }
 
 class _LiveMonitoringScreenState extends State<LiveMonitoringScreen> {
-  Timer? _timer;
+  Timer? _refreshTimer;
 
   @override
   void initState() {
     super.initState();
-
-    // 🔁 Auto refresh UI every 200ms
-    _timer = Timer.periodic(const Duration(milliseconds: 500), (timer) {
-      if (mounted) {
-        setState(() {});
-      }
+    // Rebuild UI every 100ms for a smooth live effect
+    _refreshTimer = Timer.periodic(const Duration(milliseconds: 100), (timer) {
+      if (mounted) setState(() {});
     });
   }
 
   @override
   void dispose() {
-    _timer?.cancel();
+    _refreshTimer?.cancel();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
+    // Pulling fresh data from your global LiveData class
     final eeg = LiveData.eeg;
     final emg = LiveData.emg;
     final acc = LiveData.acc;
@@ -50,6 +39,7 @@ class _LiveMonitoringScreenState extends State<LiveMonitoringScreen> {
       backgroundColor: Colors.grey[100],
       appBar: AppBar(
         title: const Text("Live Sensor Feed"),
+        elevation: 0,
         backgroundColor: Colors.white,
         foregroundColor: Colors.black,
       ),
@@ -62,18 +52,21 @@ class _LiveMonitoringScreenState extends State<LiveMonitoringScreen> {
               eeg,
               Colors.blue,
               Icons.psychology,
+              700.0, // maxY for EEG
             ),
             _buildGraphCard(
               "Muscle Activity (EMG)",
               emg,
               Colors.green,
               Icons.fitness_center,
+              300.0, // maxY for EMG
             ),
             _buildGraphCard(
               "Motion Stability (ACC)",
               acc,
               Colors.orange,
               Icons.edgesensor_high,
+              30.0, // maxY for Accelerometer (adjusted slightly up to give the line breathing room)
             ),
           ],
         ),
@@ -86,6 +79,7 @@ class _LiveMonitoringScreenState extends State<LiveMonitoringScreen> {
     List<double> buffer,
     Color color,
     IconData icon,
+    double maxY,
   ) {
     return Card(
       elevation: 2,
@@ -113,7 +107,11 @@ class _LiveMonitoringScreenState extends State<LiveMonitoringScreen> {
             SizedBox(
               height: 180,
               width: double.infinity,
-              child: ECGGraph(eegBuffer: buffer),
+              child: ECGGraph(
+                eegBuffer: buffer,
+                maxY:
+                    maxY, // ✅ CRITICAL FIX: Actually passing the maxY to the graph!
+              ),
             ),
             const SizedBox(height: 5),
             Align(

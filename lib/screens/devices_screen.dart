@@ -5,9 +5,9 @@ import 'package:fall_detection_app/screens/ai_analysis_screen.dart';
 import 'package:fall_detection_app/screens/live_data.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
-import 'package:http/http.dart' as http;
 import 'package:permission_handler/permission_handler.dart';
-import 'live_monitoring_screen.dart'; // Ensure this matches your filename
+import 'live_monitoring_screen.dart';
+import 'package:fftea/fftea.dart';
 
 class DevicesScreen extends StatefulWidget {
   final Function({
@@ -16,45 +16,47 @@ class DevicesScreen extends StatefulWidget {
     required List<double> acc,
     required String prediction,
     required double score,
+    required double currentTilt, // Add this line
+    required bool neuroAnomaly,
   })
   onDataReceived;
 
-  const DevicesScreen({Key? key, required this.onDataReceived})
-    : super(key: key);
+  final VoidCallback onRunAnalysis;
+
+  const DevicesScreen({
+    Key? key,
+    required this.onDataReceived,
+    required this.onRunAnalysis,
+  }) : super(key: key);
 
   @override
   _DevicesScreenState createState() => _DevicesScreenState();
 }
 
 class _DevicesScreenState extends State<DevicesScreen> {
+  String? lastDeviceId;
   List<ScanResult> scanResults = [];
   bool isScanning = false;
   BluetoothDevice? connectedDevice;
 
-  // --- Buffers for Live UI (Last 50 points) ---
+  // --- Buffers for UI ---
   List<double> liveEeg = [];
   List<double> liveEmg = [];
   List<double> liveAcc = [];
 
-  // --- Buffers for AI Backend (Accumulate 250 points) ---
-  List<double> eegBuffer = [];
-  List<double> emgBuffer = [];
-  List<double> axBuffer = [];
-  List<double> ayBuffer = [];
-  List<double> azBuffer = [];
-
-  String prediction = "Waiting...";
+  String prediction = "Stable";
   double score = 0.0;
-  double fallProbability = 0.0;
+  double tiltAngle = 0.0;
+  bool isAlertShown = false;
 
-  late StreamSubscription<List<ScanResult>> scanSub;
   @override
   void initState() {
     super.initState();
     requestPermissions();
-    Future.delayed(const Duration(milliseconds: 500), () {
-      startScan();
+    FlutterBluePlus.scanResults.listen((results) {
+      if (mounted) setState(() => scanResults = results);
     });
+    startScan();
   }
 
   Future<void> requestPermissions() async {
@@ -63,10 +65,6 @@ class _DevicesScreenState extends State<DevicesScreen> {
       Permission.bluetoothConnect,
       Permission.locationWhenInUse,
     ].request();
-
-    if (await Permission.locationWhenInUse.isDenied) {
-      await Permission.locationWhenInUse.request();
-    }
   }
 
   void startScan() async {
@@ -74,345 +72,231 @@ class _DevicesScreenState extends State<DevicesScreen> {
       isScanning = true;
       scanResults.clear();
     });
-
-    print("🔵 BLE Scan Started");
-
-    await FlutterBluePlus.stopScan();
-
-    // 🔥 LISTENER ONCE ONLY (SAFE)
-    FlutterBluePlus.scanResults.listen((results) {
-      for (var r in results) {
-        print(
-          "DEVICE => "
-          "name=${r.device.platformName}, "
-          "adv=${r.advertisementData.localName}, "
-          "id=${r.device.remoteId}, "
-          "rssi=${r.rssi}",
-        );
-      }
-
-      if (mounted) {
-        setState(() {
-          scanResults = results;
-        });
-      }
-    });
-
-    await FlutterBluePlus.startScan(
-      timeout: const Duration(seconds: 8),
-      androidUsesFineLocation: true,
-      withServices: [], // IMPORTANT: no filter
-    );
-
-    await Future.delayed(const Duration(seconds: 8));
-
-    await FlutterBluePlus.stopScan();
-
-    setState(() {
-      isScanning = false;
-    });
-
-    print("🛑 BLE Scan Finished");
+    await FlutterBluePlus.startScan(timeout: const Duration(seconds: 5));
+    setState(() => isScanning = false);
   }
 
   Future<void> connectToDevice(BluetoothDevice device) async {
     try {
       await device.connect();
-      setState(() {
-        connectedDevice = device;
-      });
-
+      setState(() => connectedDevice = device);
       List<BluetoothService> services = await device.discoverServices();
-      for (var service in services) {
-        for (var characteristic in service.characteristics) {
-          if (characteristic.properties.notify) {
-            await characteristic.setNotifyValue(true);
-            characteristic.value.listen((data) => _handleIncomingData(data));
+
+      for (var s in services) {
+        for (var c in s.characteristics) {
+          if (c.properties.notify) {
+            await c.setNotifyValue(true);
+
+            // ✅ FIX 1: Use lastValueStream (or onValueReceived depending on your FBP version)
+            // This ensures Flutter reliably catches every change from the ESP32
+            c.lastValueStream.listen((data) {
+              _processDataLocally(data);
+            });
           }
         }
       }
     } catch (e) {
-      print("Connection error: $e");
+      print("Connection Error: $e");
     }
   }
 
-  String buffer = "";
-  void _handleIncomingData(List<int> data) {
+  // Ensure you have this at the top of your file:
+  // import 'package:fftea/fftea.dart';
+
+  void _processDataLocally(List<int> data) {
     if (data.isEmpty) return;
-    try {
-      // String decoded = String.fromCharCodes(data);
-      // String decoded = utf8.decode(data);
-      // List<String> values = decoded.split(',');
-      buffer += utf8.decode(data);
 
-      if (!buffer.contains('\n')) return;
+    // 1. Decode the raw BLE packet
+    String packet = utf8.decode(data, allowMalformed: true).trim();
+    List<String> values = packet.split(',');
 
-      // Full packet received
-      String fullData = buffer.trim();
-      buffer = "";
+    // Expecting: [EEG, EMG, Ax, Ay, Az]
+    if (values.length >= 5) {
+      try {
+        double eeg = double.parse(values[0]);
+        double emg = double.parse(values[1]);
+        double ax = double.parse(values[2]);
+        double ay = double.parse(values[3]);
+        double az = double.parse(values[4]);
 
-      List<String> values = fullData.split(',');
+        // --- PHASE 1: ADVANCED MOTION PROCESSING ---
 
-      if (values.length < 5) return;
+        // Calculate Magnitude (Total G-force)
+        double mag = sqrt(ax * ax + ay * ay + az * az);
 
-      double eeg = double.parse(values[0]);
-      double emg = double.parse(values[1]);
-      double ax = double.parse(values[2]);
-      double ay = double.parse(values[3]);
-      double az = double.parse(values[4]);
-      double magnitude = sqrt(ax * ax + ay * ay + az * az);
+        // Calculate Tilt Angle (Posture)
+        // Standard formula to find angle relative to the vertical (Z) axis
+        double calculatedTilt = acos(az / mag) * (180 / pi);
 
-      setState(() {
-        // 1. Update Live Data Lists
-        LiveData.eeg.add(eeg);
-        LiveData.emg.add(emg);
-        LiveData.acc.add(magnitude);
+        // Calculate Sway (Isolate movement from gravity)
+        double sway = (mag - 9.8).abs();
 
-        if (LiveData.eeg.length > 100) LiveData.eeg.removeAt(0);
-        if (LiveData.emg.length > 100) LiveData.emg.removeAt(0);
-        if (LiveData.acc.length > 100) LiveData.acc.removeAt(0);
+        // --- PHASE 2: EEG BAND EXTRACTION (NON-ML) ---
 
-        // 2. Accumulate for AI Processing
-        eegBuffer.add(eeg);
-        emgBuffer.add(emg);
-        axBuffer.add(ax);
-        ayBuffer.add(ay);
-        azBuffer.add(az);
-      });
+        String status = "Stable";
+        Color statusColor = Colors.green;
 
-      // 3. Every 250 samples, hit the backend
-      if (eegBuffer.length >= 250) {
-        _sendToBackend(
-          List.from(eegBuffer),
-          List.from(emgBuffer),
-          List.from(axBuffer),
-          List.from(ayBuffer),
-          List.from(azBuffer),
+        // Add new sample to buffer for FFT
+        liveEeg.add(eeg);
+        if (liveEeg.length > 32) liveEeg.removeAt(0);
+
+        // Perform FFT if we have a full buffer (power of 2)
+        if (liveEeg.length == 32) {
+          final fft = FFT(32);
+          final freqData = fft.realFft(liveEeg);
+          final magnitudes = freqData.magnitudes();
+
+          // Band Power Calculation (Indices approximate for ~100Hz sampling)
+          double alphaPower =
+              magnitudes[3] + magnitudes[4]; // ~8-12Hz (Relaxed)
+          double betaPower =
+              magnitudes[5] + magnitudes[6]; // ~12-25Hz (Active/Anxious)
+
+          // Logic: High Beta + High Tilt = Neurological Instability
+          if (betaPower > alphaPower * 1.5 && calculatedTilt > 30.0) {
+            status = "High Instability Risk";
+            statusColor = Colors.orange;
+          }
+        }
+
+        // --- FALL DETECTION LOGIC ---
+
+        if (mag > 25.0) {
+          // Impact threshold
+          status = "FALL DETECTED!";
+          statusColor = Colors.red;
+        } else if (calculatedTilt > 60.0) {
+          // Critical Posture threshold from your doc
+          status = "Critical Lean Alert";
+          statusColor = Colors.red;
+        }
+
+        // --- UI & GLOBAL STATE UPDATE ---
+
+        setState(() {
+          tiltAngle = calculatedTilt;
+          prediction = status;
+
+          // Update lists for the Live Graphs
+          liveEmg.add(emg);
+          liveAcc.add(sway); // We plot SWAY so the line isn't a flat 9.8
+
+          if (liveEmg.length > 50) liveEmg.removeAt(0);
+          if (liveAcc.length > 50) liveAcc.removeAt(0);
+
+          // Sync to Global LiveData
+          LiveData.eeg = List.from(liveEeg);
+          LiveData.emg = List.from(liveEmg);
+          LiveData.acc = List.from(liveAcc);
+        });
+        // Inside your BLE data processing logic in DevicesScreen.dart
+        // Inside your BLE listening logic in DevicesScreen
+        widget.onDataReceived(
+          eeg: LiveData.eeg, // Use the global lists directly
+          emg: LiveData.emg, // This fixes the 'emgBuffer undefined' error
+          acc: LiveData.acc,
+          prediction: prediction,
+          score: score,
+          currentTilt:
+              tiltAngle, // Make sure 'double tiltAngle' is defined above this call
+          neuroAnomaly: prediction.contains("Risk"),
         );
-        eegBuffer.clear();
-        emgBuffer.clear();
-        axBuffer.clear();
-        ayBuffer.clear();
-        azBuffer.clear();
+
+        // --- SAFETY TRIGGER FEEDBACK ---
+
+        if (status != "Stable") {
+          // Send 'A' for Alert or 'F' for Fall to the ESP32 via BLE
+          // This triggers the DF Mini Player voice alert
+          _sendAlertToHardware(status == "FALL DETECTED!" ? "F" : "A");
+
+          if (status == "FALL DETECTED!" && !isAlertShown) {
+            isAlertShown = true;
+            _navigateToAlert();
+          }
+        } else {
+          isAlertShown = false;
+        }
+      } catch (e) {
+        print("Processing Error: $e");
       }
-    } catch (e) {
-      print("Parsing Error: $e");
     }
   }
 
-  // // Inside your _DevicesScreenState
-  // Future<void> _sendToBackend(
-  //   List<double> eeg,
-  //   List<double> emg,
-  //   List<double> ax,
-  //   List<double> ay,
-  //   List<double> az,
-  // ) async {
-  //   try {
-  //     final url = Uri.parse("http://10.70.204.89:5000/predict");
-
-  //     // 1. Send the POST request
-  //     final response = await http.post(
-  //       url,
-  //       headers: {"Content-Type": "application/json"},
-  //       // body: jsonEncode({
-  //       //   "eeg": eeg,
-  //       //   "emg": emg,
-  //       //   "ax": ax,
-  //       //   "ay": ay,
-  //       //   "az": az,
-  //       // }),
-  //       body: jsonEncode({
-  //         "eeg_signal": eeg,
-  //         "emg_signal": emg,
-  //         "ax": ax,
-  //         "ay": ay,
-  //         "az": az,
-  //       }),
-  //     );
-
-  //     // 2. Decode the response body
-  //     final result = jsonDecode(response.body);
-
-  //     // 3. Extract and cast data safely
-  //     String currentPrediction = result["status"] ?? "UNKNOWN";
-  //     // We use (result["risk_percent"] as num).toDouble() to handle both int and double from JSON
-  //     double currentScore = (result["probability"] as num).toDouble();
-
-  //     double fallProbability;
-
-  //     if (currentPrediction.contains("ALERT")) {
-  //       fallProbability = 0.85 + (currentScore / 200);
-  //     } else if (currentPrediction.contains("RISK")) {
-  //       fallProbability = 0.40 + (currentScore / 300);
-  //     } else {
-  //       fallProbability = 0.05;
-  //     }
-
-  //     if (fallProbability > 1.0) fallProbability = 1.0;
-
-  //     // setState(() {
-  //     //   prediction = currentPrediction;
-  //     //   score = currentScore;
-  //     //   this.fallProbability = fallProbability;
-  //     // });
-
-  //     // 4. Update the local UI state
-  //     if (mounted) {
-  //       setState(() {
-  //         prediction = currentPrediction;
-  //         score = currentScore;
-  //         this.fallProbability = fallProbability;
-  //       });
-
-  //       // 5. Update the parent (MainScreen) if you are using the callback
-  //       // widget.onDataReceived(
-  //       //   eeg: liveEeg,
-  //       //   emg: liveEmg,
-  //       //   acc: liveAcc,
-  //       //   prediction: currentPrediction,
-  //       //   score: currentScore,
-  //       // );
-  //       widget.onDataReceived(
-  //         eeg: LiveData.eeg,
-  //         emg: LiveData.emg,
-  //         acc: LiveData.acc,
-  //         prediction: currentPrediction,
-  //         score: currentScore,
-  //       );
-  //     }
-
-  //     // double fallProbability;
-
-  //     // if (currentPrediction.contains("ALERT")) {
-  //     //   fallProbability = 0.85 + (currentScore / 200);
-  //     // } else if (currentPrediction.contains("RISK")) {
-  //     //   fallProbability = 0.40 + (currentScore / 300);
-  //     // } else {
-  //     //   fallProbability = 0.05;
-  //     // }
-
-  //     // if (fallProbability > 1.0) fallProbability = 1.0;
-
-  //     // 6. Navigate only if high risk is detected
-  //     if (currentPrediction.contains("ALERT")) {
-  //       Navigator.push(
-  //         context,
-  //         MaterialPageRoute(
-  //           builder: (context) => AIAnalysisScreen(
-  //             prediction: currentPrediction, // Named parameter
-  //             score: currentScore, // Named parameter
-  //             fallProbability: fallProbability,
-  //           ),
-  //         ),
-  //       );
-  //     }
-
-  //     print("🌐 Backend response: ${response.body}");
-  //   } catch (e) {
-  //     print("❌ Backend Error: $e");
-  //   }
-  // }
-  bool isAlertShown = false;
-  Future<void> _sendToBackend(
-    List<double> eeg,
-    List<double> emg,
-    List<double> ax,
-    List<double> ay,
-    List<double> az,
-  ) async {
+  // Helper function to write back to the ESP32
+  void _sendAlertToHardware(String command) async {
+    if (connectedDevice == null) return;
     try {
-      final url = Uri.parse("http://10.70.204.89:5000/predict");
-
-      final response = await http.post(
-        url,
-        headers: {"Content-Type": "application/json"},
-        body: jsonEncode({
-          "eeg_signal": eeg,
-          "emg_signal": emg,
-          "ax": ax,
-          "ay": ay,
-          "az": az,
-        }),
-      );
-
-      final result = jsonDecode(response.body);
-
-      String currentPrediction = result["status"] ?? "UNKNOWN";
-      double currentScore = (result["probability"] as num).toDouble();
-
-      double fallProbability;
-
-      if (currentPrediction.contains("ALERT")) {
-        fallProbability = 0.85 + (currentScore / 200);
-      } else if (currentPrediction.contains("RISK")) {
-        fallProbability = 0.40 + (currentScore / 300);
-      } else {
-        fallProbability = 0.05;
+      List<BluetoothService> services = await connectedDevice!
+          .discoverServices();
+      for (var s in services) {
+        for (var c in s.characteristics) {
+          if (c.properties.write) {
+            await c.write(utf8.encode(command));
+            return; // Message sent
+          }
+        }
       }
-
-      if (fallProbability > 1.0) fallProbability = 1.0;
-
-      if (mounted) {
-        setState(() {
-          prediction = currentPrediction;
-          score = currentScore;
-          this.fallProbability = fallProbability;
-        });
-
-        widget.onDataReceived(
-          eeg: LiveData.eeg,
-          emg: LiveData.emg,
-          acc: LiveData.acc,
-          prediction: currentPrediction,
-          score: currentScore,
-        );
-      }
-
-      if (currentPrediction.contains("ALERT") && !isAlertShown) {
-        isAlertShown = true;
-
-        Navigator.push(
-          context,
-          MaterialPageRoute(
-            builder: (context) => AIAnalysisScreen(
-              prediction: currentPrediction,
-              score: currentScore,
-              fallProbability: fallProbability,
-            ),
-          ),
-        );
-      }
-
-      print("🌐 Backend response: ${response.body}");
     } catch (e) {
-      print("❌ Backend Error: $e");
+      print("BLE Write Error: $e");
     }
+  }
+
+  void _navigateToAlert() {
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (context) => AIAnalysisScreen(
+          prediction: prediction,
+          score: prediction == "Stable" ? 10.0 : 85.0,
+          fallProbability: prediction == "FALL DETECTED!" ? 0.98 : 0.20,
+          // REMOVED: currentTilt (The screen now gets this from LiveData)
+          // REMOVED: neuroAnomaly (The screen now calculates this from score)
+        ),
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: Text("Neuro-Fall Hub")),
+      appBar: AppBar(title: const Text("Neuro-Fall Hub")),
       body: Column(
         children: [
-          _buildConnectionHeader(),
-          _buildStatusCard(),
+          _buildStatusHeader(),
 
-          // Navigation to Live Graphs
+          // Buttons Row
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 10),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+              children: [
+                ElevatedButton.icon(
+                  onPressed: startScan,
+                  icon: Icon(isScanning ? Icons.sync : Icons.search),
+                  label: Text(isScanning ? "Scanning..." : "Scan"),
+                ),
+                ElevatedButton.icon(
+                  onPressed: widget.onRunAnalysis,
+                  icon: const Icon(Icons.analytics),
+                  label: const Text("Run Analysis"),
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: Colors.blue[50],
+                  ),
+                ),
+              ],
+            ),
+          ),
+
           if (connectedDevice != null)
             ListTile(
-              tileColor: Colors.blue.shade50,
-              leading: Icon(Icons.show_chart),
-              title: Text("View Live Sensor Graphs"),
+              tileColor: Colors.blue[50],
+              leading: const Icon(Icons.show_chart, color: Colors.blue),
+              title: const Text("View Live Graphs"),
+              trailing: const Icon(Icons.arrow_forward_ios, size: 16),
               onTap: () => Navigator.push(
                 context,
                 MaterialPageRoute(
-                  builder: (context) => LiveMonitoringScreen(
-                    eegData: liveEeg,
-                    emgData: liveEmg,
-                    accData: liveAcc,
-                  ),
+                  builder: (context) => const LiveMonitoringScreen(),
                 ),
               ),
             ),
@@ -423,78 +307,34 @@ class _DevicesScreenState extends State<DevicesScreen> {
     );
   }
 
-  Widget _buildConnectionHeader() {
-    if (connectedDevice == null) return SizedBox.shrink();
+  Widget _buildStatusHeader() {
     return Container(
-      padding: EdgeInsets.all(12),
-      color: Colors.green.shade50,
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+      padding: const EdgeInsets.all(20),
+      // Use a width of double.infinity to make it span the screen
+      width: double.infinity,
+      color: prediction.contains("FALL") ? Colors.red[100] : Colors.green[100],
+      child: Column(
         children: [
-          Text("Active: ${connectedDevice!.platformName}"),
-          TextButton(
-            onPressed: () => connectedDevice!.disconnect(),
-            child: Text("Disconnect"),
+          Text(
+            "Status: $prediction",
+            style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
           ),
+          // Tilt Text removed from here as requested
         ],
       ),
     );
   }
 
-  Widget _buildStatusCard() {
-    if (prediction == "Waiting...") return SizedBox.shrink();
-    return Card(
-      margin: EdgeInsets.all(10),
-      color: prediction.contains("SAFE")
-          ? Colors.green.shade100
-          : Colors.red.shade100,
-      child: ListTile(
-        title: Text(
-          "AI Status: $prediction",
-          style: TextStyle(fontWeight: FontWeight.bold),
-        ),
-        subtitle: Text("Risk Score: ${score.toStringAsFixed(1)}%"),
-        onTap: () => Navigator.push(
-          context,
-          MaterialPageRoute(
-            builder: (context) => AIAnalysisScreen(
-              prediction: prediction,
-              score: score,
-              fallProbability: fallProbability,
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-
   Widget _buildDeviceList() {
-    if (scanResults.isEmpty) {
-      return const Center(child: Text("No devices found. Try scanning again."));
-    }
-
     return ListView.builder(
       itemCount: scanResults.length,
-      itemBuilder: (context, i) {
-        final r = scanResults[i];
-
-        return ListTile(
-          title: Text(
-            r.device.platformName.isNotEmpty
-                ? r.device.platformName
-                : "UNKNOWN DEVICE",
-          ),
-          subtitle: Text(
-            "ID: ${r.device.remoteId}\n"
-            "RSSI: ${r.rssi}\n"
-            "ADV NAME: ${r.advertisementData.localName}",
-          ),
-          trailing: ElevatedButton(
-            onPressed: () => connectToDevice(r.device),
-            child: Text("Connect"),
-          ),
-        );
-      },
+      itemBuilder: (c, i) => ListTile(
+        title: Text(scanResults[i].device.platformName),
+        trailing: ElevatedButton(
+          onPressed: () => connectToDevice(scanResults[i].device),
+          child: const Text("Connect"),
+        ),
+      ),
     );
   }
 }

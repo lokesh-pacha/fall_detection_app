@@ -1,71 +1,17 @@
-// import 'package:flutter/material.dart';
-// import 'package:fl_chart/fl_chart.dart';
-
-// class ECGGraph extends StatelessWidget {
-//  final List<double> eegBuffer;
-//  final double height;
-
-//  // Accept height so parent can control it
-//  ECGGraph({required this.eegBuffer, this.height = 150});
-
-//  @override
-//  Widget build(BuildContext context) {
-//    return SizedBox(
-//      height: height, // fixed height
-//      width: double.infinity,
-//      child: Container(
-//        decoration: BoxDecoration(
-//          color: Colors.black, // black background
-//          borderRadius: BorderRadius.circular(12),
-//        ),
-//        padding: EdgeInsets.all(8),
-//        child: LineChart(
-//          LineChartData(
-//            backgroundColor: Colors.black,
-//            gridData: FlGridData(
-//              show: true,
-//              drawVerticalLine: true,
-//              horizontalInterval: 20,
-//              verticalInterval: 5,
-//              getDrawingHorizontalLine: (value) => FlLine(
-//                color: Colors.grey.shade800,
-//                strokeWidth: 1,
-//              ),
-//              getDrawingVerticalLine: (value) => FlLine(
-//                color: Colors.grey.shade800,
-//                strokeWidth: 1,
-//              ),
-//            ),
-//            titlesData: FlTitlesData(show: false),
-//            borderData: FlBorderData(show: false),
-//            lineBarsData: [
-//              LineChartBarData(
-//                spots: eegBuffer
-//                    .asMap()
-//                    .entries
-//                    .map((e) => FlSpot(e.key.toDouble(), e.value))
-//                    .toList(),
-//                isCurved: true,
-//                color: Colors.green,
-//                dotData: FlDotData(show: false),
-//                belowBarData: BarAreaData(show: false),
-//              ),
-//            ],
-//          ),
-//        ),
-//      ),
-//    );
-//  }
-// }
-
 import 'package:flutter/material.dart';
 import 'package:fl_chart/fl_chart.dart';
 
 class ECGGraph extends StatelessWidget {
   final List<double> eegBuffer;
   final double height;
+  final double maxY;
 
-  ECGGraph({required this.eegBuffer, this.height = 150});
+  const ECGGraph({
+    Key? key,
+    required this.eegBuffer,
+    this.height = 180,
+    this.maxY = 100.0,
+  }) : super(key: key);
 
   @override
   Widget build(BuildContext context) {
@@ -81,7 +27,7 @@ class ECGGraph extends StatelessWidget {
       child: LineChart(
         LineChartData(
           minY: 0,
-          maxY: 600, // adjust based on your EEG range
+          maxY: maxY, // adjust based on your EEG range
           // ---------------- GRID ----------------
           gridData: FlGridData(
             show: true,

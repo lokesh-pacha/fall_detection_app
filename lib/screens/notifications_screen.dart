@@ -1,52 +1,108 @@
 import 'package:flutter/material.dart';
 
 class NotificationsScreen extends StatelessWidget {
- // Sample notifications data
- final List<Map<String, String>> notifications = [
-   {"title": "High heart rate detected", "time": "Today, 10:30 AM", "type": "alert"},
-   {"title": "Motion unstable", "time": "Today, 11:00 AM", "type": "warning"},
-   {"title": "Muscle activity high", "time": "Yesterday, 08:45 PM", "type": "info"},
- ];
+  final List<Map<String, dynamic>> notifications;
 
- Icon _getIcon(String type) {
-   switch (type) {
-     case "alert":
-       return Icon(Icons.warning, color: Colors.red);
-     case "warning":
-       return Icon(Icons.info, color: Colors.orange);
-     default:
-       return Icon(Icons.notifications, color: Colors.blue);
-   }
- }
+  const NotificationsScreen({super.key, required this.notifications});
 
- @override
- Widget build(BuildContext context) {
-   return Scaffold(
-     appBar: AppBar(title: Text("Notifications")),
-     backgroundColor: Colors.grey.shade100,
-     body: ListView.builder(
-       padding: EdgeInsets.all(12),
-       itemCount: notifications.length,
-       itemBuilder: (context, index) {
-         var notif = notifications[index];
-         return Card(
-           shape:
-           RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-           margin: EdgeInsets.symmetric(vertical: 6),
-           child: ListTile(
-             leading: _getIcon(notif["type"]!),
-             title: Text(notif["title"]!,
-                 style: TextStyle(fontWeight: FontWeight.bold)),
-             subtitle: Text(notif["time"]!),
-             trailing: Icon(Icons.arrow_forward_ios, size: 18),
-             onTap: () {
-               // Optional: Navigate to notification details
-             },
-           ),
-         );
-       },
-     ),
-   );
- }
+  IconData _getIcon(String type) {
+    switch (type) {
+      case "FALL":
+        return Icons.warning_rounded;
+      case "LEAN":
+        return Icons.info_outline_rounded;
+      default:
+        return Icons.notifications_active_outlined;
+    }
+  }
+
+  Color _getColor(String type) {
+    switch (type) {
+      case "FALL":
+        return Colors.redAccent;
+      case "LEAN":
+        return Colors.orangeAccent;
+      default:
+        return Colors.blueAccent;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: const Color(0xFF0F172A), // Dark Slate
+      appBar: AppBar(
+        title: const Text(
+          "Alert History",
+          style: TextStyle(fontWeight: FontWeight.bold),
+        ),
+        backgroundColor: Colors.transparent,
+        elevation: 0,
+      ),
+      body: notifications.isEmpty
+          ? _buildEmptyState()
+          : ListView.builder(
+              padding: const EdgeInsets.all(16),
+              itemCount: notifications.length,
+              itemBuilder: (context, index) {
+                var notif = notifications[index];
+                Color themeColor = _getColor(notif["type"]!);
+
+                return Container(
+                  margin: const EdgeInsets.only(bottom: 12),
+                  decoration: BoxDecoration(
+                    color: Colors.white.withOpacity(0.05),
+                    borderRadius: BorderRadius.circular(20),
+                    border: Border.all(color: themeColor.withOpacity(0.2)),
+                  ),
+                  child: ListTile(
+                    contentPadding: const EdgeInsets.symmetric(
+                      horizontal: 20,
+                      vertical: 8,
+                    ),
+                    leading: CircleAvatar(
+                      backgroundColor: themeColor.withOpacity(0.1),
+                      child: Icon(_getIcon(notif["type"]!), color: themeColor),
+                    ),
+                    title: Text(
+                      notif["title"]!,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                    subtitle: Text(
+                      "Time: ${notif["time"]}",
+                      style: TextStyle(color: Colors.white.withOpacity(0.5)),
+                    ),
+                    trailing: const Icon(
+                      Icons.chevron_right,
+                      color: Colors.white24,
+                    ),
+                  ),
+                );
+              },
+            ),
+    );
+  }
+
+  Widget _buildEmptyState() {
+    return Center(
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          Icon(
+            Icons.notifications_off_outlined,
+            size: 80,
+            color: Colors.white.withOpacity(0.1),
+          ),
+          const SizedBox(height: 16),
+          const Text(
+            "No Recent Alerts",
+            style: TextStyle(color: Colors.white38, fontSize: 16),
+          ),
+        ],
+      ),
+    );
+  }
 }
-
